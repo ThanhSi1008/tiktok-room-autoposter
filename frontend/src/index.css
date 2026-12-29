@@ -1,0 +1,113 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  input,
+  select,
+  textarea {
+    font: inherit;
+    font-size: max(0.95rem, 1em);
+  }
+
+  :where(a, button, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid #34d399;
+    outline-offset: 2px;
+  }
+
+  /* Modern Web Guidance: validate select/input visually only after user interaction */
+  select:user-invalid,
+  input:user-invalid,
+  textarea:user-invalid {
+    border-color: #f43f5e;
+    background-color: rgba(159, 18, 57, 0.16);
+  }
+
+  select:user-valid {
+    border-color: #10b981;
+  }
+}
+
+.visually-hidden {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Container-query responsive table wrapper */
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+}
+
+.responsive-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.responsive-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+@container (width < 640px) {
+  .responsive-table,
+  .responsive-table caption,
+  .responsive-table thead,
+  .responsive-table tbody,
+  .responsive-table tr,
+  .responsive-table th,
+  .responsive-table td {
+    display: block;
+  }
+
+  .responsive-table thead {
+    display: none;
+  }
+
+  .responsive-table tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid rgb(51 65 85);
+    border-radius: 0.75rem;
+    padding: 0.75rem;
+    background: rgba(15, 23, 42, 0.7);
+  }
+
+  .responsive-table tbody th {
+    overflow-wrap: anywhere;
+  }
+
+  .responsive-table td[data-label] {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.75rem;
+    padding-block: 0.35rem;
+    border: 0;
+  }
+
+  .responsive-table td[data-label]::before {
+    content: attr(data-label) ': ';
+    color: rgb(148 163 184);
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .responsive-table td[data-label] .table-cell-value {
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+}
