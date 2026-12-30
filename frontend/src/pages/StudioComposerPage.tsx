@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { AlertOctagon, CalendarClock, Film, Send, UploadCloud } from 'lucide-react'
+import { AlertOctagon, CalendarClock, Film, Info, Laptop, Send, Sparkles, UploadCloud } from 'lucide-react'
 import {
   api,
   formatLocalTime,
   type CaptionLintResult,
   type CreatorInfo,
+  type PublishMode,
   type ReviewAngleOption,
   type Room,
   type SlotPlanPreview,
@@ -37,7 +38,7 @@ export function StudioComposerPage({
   const [selectedRoomId, setSelectedRoomId] = useState(availableRooms[0]?.id ?? '')
   const [selectedVideoId, setSelectedVideoId] = useState('')
   const [selectedAccountId, setSelectedAccountId] = useState(accounts[0]?.id ?? '')
-  const [publishMode, setPublishMode] = useState<'INBOX_DRAFT' | 'DIRECT_POST'>('INBOX_DRAFT')
+  const [publishMode, setPublishMode] = useState<PublishMode>(accounts[0]?.publish_mode ?? 'INBOX_DRAFT')
 
   const [uploading, setUploading] = useState(false)
   const [angles, setAngles] = useState<ReviewAngleOption[]>([])
@@ -191,21 +192,21 @@ export function StudioComposerPage({
     if (!selectedAccountId) return
     setBanner(null)
     try {
-      const plan = await api.planSlot(selectedAccountId)
+      const plan = await api.planSlot(selectedAccountId, publishMode)
       setSlotPreview(plan)
     } catch (err) {
       setBanner({ type: 'err', text: (err as Error).message })
     }
   }
 
-  async function handleSubmitJob(e: React.FormEvent) {
-    e.preventDefault()
+  async function submitJob(prepareImmediately: boolean) {
     if (!activeVideo || !selectedAccountId) {
       setBanner({ type: 'err', text: 'Hãy chọn kênh TikTok và tải lên 1 video hợp lệ trước.' })
       return
     }
     const derivedHashtags = Array.from(new Set(caption.match(/#[\w\u00C0-\u1EF9]+/g) ?? []))
     const isDirectPost = publishMode === 'DIRECT_POST'
+    const isWebHandoff = publishMode === 'WEB_STUDIO_HANDOFF'
     setSubmitting(true)
     setBanner(null)
     try {
@@ -225,9 +226,16 @@ export function StudioComposerPage({
         brand_content_toggle: isDirectPost ? brandContent : false,
         music_consent_accepted: isDirectPost ? musicConsent : false,
         scheduled_at: slotPreview?.scheduled_at_utc ?? null,
+        ...(isWebHandoff ? { prepare_immediately: prepareImmediately } : {}),
       })
       await onRefresh()
-      setBanner({ type: 'ok', text: 'Đã đưa video vào hàng đợi đăng an toàn!' })
+      setBanner({
+        type: 'ok',
+        text:
+          isWebHandoff && prepareImmediately
+            ? 'Đã chuẩn bị xong gói bàn giao TikTok Studio Web (READY_FOR_WEB_STUDIO)!'
+            : 'Đã đưa video vào hàng đợi đăng an toàn!',
+      })
       setSlotPreview(null)
       onNavigateQueue()
     } catch (err) {
@@ -235,6 +243,11 @@ export function StudioComposerPage({
     } finally {
       setSubmitting(false)
     }
+  }
+
+  async function handleSubmitJob(e: React.FormEvent) {
+    e.preventDefault()
+    await submitJob(false)
   }
 
   const selectedAccount = accounts.find((a) => a.id === selectedAccountId) ?? null
@@ -408,14 +421,33 @@ export function StudioComposerPage({
 
           <fieldset className="min-w-0">
             <legend className="text-xs text-slate-300 mb-1.5">Phương thức đẩy lên TikTok</legend>
-            <div className="flex flex-wrap gap-4 pt-1 text-sm">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap gap-3 pt-1 text-sm">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="radio"
+                  name="publish_mode"
+                  value="WEB_STUDIO_HANDOFF"
+                  checked={publishMode === 'WEB_STUDIO_HANDOFF'}
+                  onChange={() => {
+                    setPublishMode('WEB_STUDIO_HANDOFF')
+                    setSlotPreview(null)
+                  }}
+                  className="accent-violet-500"
+                />
+                <span className="text-violet-200 font-medium">
+                  PC Web Studio Handoff ($0 — Kéo thả lên web chính chủ)
+                </span>
+              </label>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="radio"
                   name="publish_mode"
                   value="INBOX_DRAFT"
                   checked={publishMode === 'INBOX_DRAFT'}
-                  onChange={() => setPublishMode('INBOX_DRAFT')}
+                  onChange={() => {
+                    setPublishMode('INBOX_DRAFT')
+                    setSlotPreview(null)
+                  }}
                   className="accent-emerald-500"
                 />
                 <span>Inbox Draft (chạy ngay kênh Public)</span>
@@ -426,7 +458,10 @@ export function StudioComposerPage({
                   name="publish_mode"
                   value="DIRECT_POST"
                   checked={publishMode === 'DIRECT_POST'}
-                  onChange={() => setPublishMode('DIRECT_POST')}
+                  onChange={() => {
+                    setPublishMode('DIRECT_POST')
+                    setSlotPreview(null)
+                  }}
                   className="accent-cyan-500"
                 />
                 <span>Direct Post (cần Audit)</span>
@@ -451,6 +486,34 @@ export function StudioComposerPage({
                   Tạm dừng tới: {formatLocalTime(selectedAccount.paused_until)} — Hãy khôi phục ở tab Kênh &amp; Sức khỏe trước khi xếp lịch.
                 </p>
               ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {publishMode === 'WEB_STUDIO_HANDOFF' ? (
+          <div className="flex items-start gap-3 rounded-xl border border-violet-500/40 bg-violet-950/25 p-4 text-xs text-violet-100">
+            <Laptop className="h-5 w-5 text-violet-300 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="space-y-1.5 min-w-0 flex-1">
+              <p className="font-semibold text-sm text-violet-100 flex items-center gap-1.5">
+                <Info className="h-4 w-4 text-emerald-300 shrink-0" aria-hidden="true" />
+                Quy chuẩn TikTok Studio Web ($0 — Không dùng Bot / Không cần API Key)
+              </p>
+              <ul className="space-y-1 text-violet-200/90 list-disc pl-4">
+                <li>
+                  <strong>Khung giờ hẹn lịch hợp lệ:</strong> tối thiểu{' '}
+                  <strong>+{systemStatus?.web_studio_min_schedule_minutes ?? 15} phút</strong> từ hiện tại và tối đa{' '}
+                  <strong>+{systemStatus?.web_studio_max_schedule_days ?? 10} ngày</strong> tới.
+                </li>
+                <li>
+                  <strong>Quyền xem khuyến nghị:</strong>{' '}
+                  <span className="text-emerald-300 font-semibold">Everyone (Công khai)</span> để thuật toán TikTok
+                  Studio Web cho phép Schedule trước 15 phút – 10 ngày và phân phối FYP bình thường.
+                </li>
+                <li>
+                  Video vẫn được chạy đủ Anti-Spam 5 lớp, chuẩn hóa FFmpeg sạch, gán Golden Slot + Jitter + Multi-Account
+                  Stagger và bảo toàn Room Cooldown / Daily Cap.
+                </li>
+              </ul>
             </div>
           </div>
         ) : null}
@@ -521,14 +584,36 @@ export function StudioComposerPage({
                       ? 'Hoàn tất đủ thông tin Direct Post (quyền riêng tư, thương mại, đồng ý bản quyền nhạc) trước khi xếp lịch.'
                       : 'Tất cả điều kiện chống spam đều sẵn sàng.'}
           </p>
-          <button
-            type="submit"
-            disabled={submitDisabled}
-            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed"
-          >
-            <Send className="h-4 w-4" aria-hidden="true" />
-            {submitting ? 'Đang xếp lịch...' : 'Đưa vào hàng đợi an toàn'}
-          </button>
+          {publishMode === 'WEB_STUDIO_HANDOFF' ? (
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="submit"
+                disabled={submitDisabled}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-4 py-2.5 text-sm font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Send className="h-4 w-4" aria-hidden="true" />
+                {submitting ? 'Đang xử lý...' : 'Xếp vào lịch tuần (QUEUED)'}
+              </button>
+              <button
+                type="button"
+                disabled={submitDisabled}
+                onClick={() => void submitJob(true)}
+                className="inline-flex items-center gap-2 rounded-lg bg-violet-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-violet-500 disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+                {submitting ? 'Đang chuẩn bị...' : 'Chuẩn bị bàn giao ngay (READY_FOR_WEB_STUDIO)'}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="submit"
+              disabled={submitDisabled}
+              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <Send className="h-4 w-4" aria-hidden="true" />
+              {submitting ? 'Đang xếp lịch...' : 'Đưa vào hàng đợi an toàn'}
+            </button>
+          )}
         </div>
       </section>
     </form>

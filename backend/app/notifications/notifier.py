@@ -47,6 +47,28 @@ class Notifier:
         )
         await self.send_alert(title="Inbox Draft Ready", message=message, severity="INFO")
 
+    async def notify_web_handoff_ready(
+        self,
+        account_nickname: str,
+        room_code: str,
+        district: str,
+        recommended_local_time: str,
+        caption_text: str,
+        video_filename: str,
+    ) -> None:
+        message = (
+            f"[PC Web Studio Handoff Sẵn Sàng]\n"
+            f"Kênh: {account_nickname}\n"
+            f"Phòng: {room_code} ({district})\n"
+            f"File MP4 sạch: {video_filename}\n"
+            f"Giờ hẹn đề xuất: {recommended_local_time}\n\n"
+            f"--- COPY CAPTION ---\n"
+            f"{caption_text}\n"
+            f"--------------------\n"
+            f"Hướng dẫn: Mở TikTok Studio Web (tiktok.com/tiktokstudio/upload) -> Kéo thả MP4 -> Dán caption -> Chọn Everyone -> Schedule."
+        )
+        await self.send_alert(title="Web Studio Handoff Ready", message=message, severity="INFO")
+
     async def notify_circuit_breaker(self, account_nickname: str, reason: str) -> None:
         message = (
             f"[CẢNH BÁO NGẮT MẠCH KÊNH]\n"

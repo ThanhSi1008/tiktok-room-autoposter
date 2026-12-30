@@ -31,6 +31,7 @@ router = APIRouter(prefix="/api/accounts", tags=["accounts"])
 def _serialize_account(account: TikTokAccount, today_posts: int, pending_drafts_24h: int) -> dict:
     health = evaluate_account_health(account)
     is_sandbox = account.open_id.startswith("sandbox_")
+    is_local_web = account.open_id.startswith("webstudio_")
     return {
         "id": account.id,
         "open_id": account.open_id,
@@ -52,6 +53,7 @@ def _serialize_account(account: TikTokAccount, today_posts: int, pending_drafts_
         "today_posts": today_posts,
         "pending_drafts_24h": pending_drafts_24h,
         "is_sandbox": is_sandbox,
+        "is_local_web": is_local_web,
         "created_at": utc_iso(account.created_at),
     }
 
@@ -62,6 +64,8 @@ _ACTIVE_TODAY_STATUSES = frozenset(
         JobStatus.UPLOADING.value,
         JobStatus.POLLING.value,
         JobStatus.INBOX_READY.value,
+        JobStatus.READY_FOR_WEB_STUDIO.value,
+        JobStatus.SCHEDULED_ON_WEB.value,
         JobStatus.PUBLISHED.value,
     }
 )
@@ -74,6 +78,10 @@ def _as_utc(dt: datetime) -> datetime:
 def _effective_job_time(job: PostJob) -> datetime:
     if job.status in {JobStatus.INBOX_READY.value, JobStatus.PUBLISHED.value}:
         ts = job.published_at or job.uploaded_at or job.scheduled_at
+    elif job.status == JobStatus.SCHEDULED_ON_WEB.value:
+        ts = job.web_scheduled_at or job.scheduled_at
+    elif job.status == JobStatus.READY_FOR_WEB_STUDIO.value:
+        ts = job.recommended_web_scheduled_at or job.scheduled_at
     else:
         ts = job.scheduled_at
     return _as_utc(ts)
@@ -149,7 +157,7 @@ def update_account(
         if body.district_focus is not None:
             acc.district_focus = body.district_focus.strip()
         if body.publish_mode is not None:
-            if body.publish_mode not in {PublishMode.INBOX_DRAFT.value, PublishMode.DIRECT_POST.value}:
+            if body.publish_mode not in {m.value for m in PublishMode}:
                 raise HTTPException(status_code=400, detail="publish_mode không hợp lệ.")
             acc.publish_mode = body.publish_mode
         if body.warmup_stage is not None:
@@ -273,7 +281,8 @@ async def get_creator_info(
             raise HTTPException(status_code=404, detail="Không tìm thấy kênh TikTok.")
 
         is_sandbox = acc.open_id.startswith("sandbox_")
-        if is_sandbox:
+        is_local_web = acc.open_id.startswith("webstudio_")
+        if is_sandbox or is_local_web:
             audited = container.settings.tiktok_direct_post_audited
             return {
                 "creator_avatar_url": acc.avatar_url,
@@ -281,7 +290,7 @@ async def get_creator_info(
                 "creator_nickname": acc.nickname,
                 "privacy_level_options": (
                     ["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]
-                    if audited
+                    if (audited or is_local_web)
                     else ["SELF_ONLY"]
                 ),
                 "comment_disabled": False,
@@ -289,7 +298,7 @@ async def get_creator_info(
                 "stitch_disabled": False,
                 "max_video_post_duration_sec": 600,
                 "direct_post_audited": audited,
-                "source": "sandbox_preview",
+                "source": "local_web_preview" if is_local_web else "sandbox_preview",
             }
 
         now = datetime.now(timezone.utc)

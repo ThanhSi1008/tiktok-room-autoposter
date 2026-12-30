@@ -39,6 +39,7 @@ def new_uuid() -> str:
 class PublishMode(str, Enum):
     INBOX_DRAFT = "INBOX_DRAFT"
     DIRECT_POST = "DIRECT_POST"
+    WEB_STUDIO_HANDOFF = "WEB_STUDIO_HANDOFF"
 
 
 class WarmupStage(str, Enum):
@@ -65,6 +66,8 @@ class JobStatus(str, Enum):
     UPLOADING = "UPLOADING"
     POLLING = "POLLING"
     INBOX_READY = "INBOX_READY"
+    READY_FOR_WEB_STUDIO = "READY_FOR_WEB_STUDIO"
+    SCHEDULED_ON_WEB = "SCHEDULED_ON_WEB"
     PUBLISHED = "PUBLISHED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
@@ -185,7 +188,7 @@ class PostJob(Base):
 
     # TikTok UX-compliant posting options
     publish_mode: Mapped[str] = mapped_column(
-        String(32), default=PublishMode.INBOX_DRAFT.value, nullable=False
+        String(32), default=PublishMode.INBOX_DRAFT.value, nullable=False, index=True
     )
     privacy_level: Mapped[str] = mapped_column(String(64), default="", nullable=False)
     disable_comment: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -204,6 +207,10 @@ class PostJob(Base):
 
     uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    handoff_prepared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recommended_web_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    web_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    handoff_notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
     views_24h: Mapped[int | None] = mapped_column(Integer, nullable=True)
     fyp_warning_flagged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 

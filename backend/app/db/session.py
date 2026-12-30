@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -56,6 +56,24 @@ class DatabaseManager:
         from app.db import models  # noqa: F401
 
         Base.metadata.create_all(bind=self.engine)
+        self._apply_additive_migrations()
+
+    def _apply_additive_migrations(self) -> None:
+        if self.engine.dialect.name != "sqlite":
+            return
+        with self.engine.begin() as conn:
+            table_info = conn.execute(text("PRAGMA table_info(post_jobs)")).fetchall()
+            existing_cols = {row[1] for row in table_info}
+            additive_columns = (
+                ("handoff_prepared_at", "DATETIME"),
+                ("recommended_web_scheduled_at", "DATETIME"),
+                ("web_scheduled_at", "DATETIME"),
+                ("handoff_notes", "TEXT NOT NULL DEFAULT ''"),
+            )
+            for col_name, ddl_type in additive_columns:
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE post_jobs ADD COLUMN {col_name} {ddl_type}"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_post_jobs_publish_mode ON post_jobs (publish_mode)"))
 
     def get_session(self) -> Generator[Session, None, None]:
         session = self.session_factory()

@@ -33,6 +33,8 @@ class ScheduledSlotInfo:
     status: str
     uploaded_at: datetime | None = None
     published_at: datetime | None = None
+    recommended_web_scheduled_at: datetime | None = None
+    web_scheduled_at: datetime | None = None
 
 
 @dataclass
@@ -50,6 +52,10 @@ def _as_utc(dt: datetime) -> datetime:
 def _effective_slot_time(job: ScheduledSlotInfo) -> datetime:
     if job.status in {"INBOX_READY", "PUBLISHED"}:
         return _as_utc(job.published_at or job.uploaded_at or job.scheduled_at)
+    if job.status == "SCHEDULED_ON_WEB":
+        return _as_utc(job.web_scheduled_at or job.scheduled_at)
+    if job.status == "READY_FOR_WEB_STUDIO":
+        return _as_utc(job.recommended_web_scheduled_at or job.scheduled_at)
     return _as_utc(job.scheduled_at)
 
 
@@ -87,8 +93,11 @@ def plan_next_slot(
     effective_min_gap = max(1200, min_gap_minutes) if is_warmup else max(180, min_gap_minutes)
     windows = WARMUP_PRIME_WINDOWS if is_warmup else ESTABLISHED_PRIME_WINDOWS
 
-    # Protect TikTok's 5 pending inbox drafts / 24h ceiling
+    # Protect TikTok's 5 pending inbox drafts / 24h ceiling (INBOX_DRAFT only)
+    # and enforce >=20m lead buffer for TikTok Studio Web scheduling
     min_start_utc = now_utc + timedelta(minutes=5)
+    if publish_mode == PublishMode.WEB_STUDIO_HANDOFF.value:
+        min_start_utc = max(min_start_utc, now_utc + timedelta(minutes=20))
     if publish_mode == PublishMode.INBOX_DRAFT.value and pending_inbox_drafts_24h >= max_pending_inbox_drafts_24h:
         min_start_utc = max(min_start_utc, now_utc + timedelta(hours=24))
         warnings.append(
@@ -96,7 +105,15 @@ def plan_next_slot(
             "lịch được đẩy sang sau 24 giờ để tránh chạm giới hạn 5 draft/24h của TikTok."
         )
 
-    active_statuses = {"QUEUED", "UPLOADING", "POLLING", "INBOX_READY", "PUBLISHED"}
+    active_statuses = {
+        "QUEUED",
+        "UPLOADING",
+        "POLLING",
+        "INBOX_READY",
+        "READY_FOR_WEB_STUDIO",
+        "SCHEDULED_ON_WEB",
+        "PUBLISHED",
+    }
     relevant_jobs = [j for j in existing_jobs if j.status in active_statuses]
     same_account_times = [_effective_slot_time(j) for j in relevant_jobs if j.account_id == account_id]
     other_account_times = [_effective_slot_time(j) for j in relevant_jobs if j.account_id != account_id]
@@ -146,6 +163,12 @@ def plan_next_slot(
                     for other in other_account_times
                 ):
                     continue
+
+                if publish_mode == PublishMode.WEB_STUDIO_HANDOFF.value and cand_utc > now_utc + timedelta(days=10):
+                    warnings.append(
+                        "Khung giờ trống gần nhất vượt quá giới hạn +10 ngày của TikTok Studio Web (Everyone). "
+                        "Hãy giữ job ở trạng thái QUEUED và chuẩn bị bàn giao khi gần đến ngày đăng."
+                    )
 
                 stage_note = "chế độ Warmup (1 bài/ngày)" if is_warmup else f"kênh ổn định ({effective_cap} bài/ngày)"
                 rationale = (

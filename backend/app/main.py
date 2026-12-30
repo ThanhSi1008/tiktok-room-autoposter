@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -92,6 +93,10 @@ def create_app(
             "llm_configured": bool(cfg.llm_api_base_url and cfg.llm_api_key and cfg.llm_model),
             "max_upload_size_mb": cfg.max_upload_size_mb,
             "max_pending_inbox_drafts_24h": cfg.max_pending_inbox_drafts_24h,
+            "web_studio_upload_url": cfg.web_studio_upload_url,
+            "web_studio_min_schedule_minutes": cfg.web_studio_min_schedule_minutes,
+            "web_studio_max_schedule_days": cfg.web_studio_max_schedule_days,
+            "os_reveal_supported": (not cfg.disable_os_shell_open) and (sys.platform in {"win32", "darwin", "linux"}),
         }
 
     # Serve built Vite SPA in production single-port mode

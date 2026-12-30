@@ -90,13 +90,15 @@ export function App() {
     return () => window.clearInterval(timer)
   }, [hasActiveJobs, refreshAll])
 
+  const readyForWebCount = jobs.filter((j) => j.status === 'READY_FOR_WEB_STUDIO').length
   const inboxReadyCount = jobs.filter((j) => j.status === 'INBOX_READY').length
+  const pendingActionCount = readyForWebCount + inboxReadyCount
 
   const navItems: { key: TabKey; label: string; icon: typeof LayoutDashboard; badge?: number }[] = [
     { key: 'dashboard', label: 'Kênh & Sức khỏe', icon: LayoutDashboard },
     { key: 'rooms', label: 'Kho Phòng Trọ', icon: Building2, badge: rooms.length },
     { key: 'studio', label: 'Kiểm duyệt & Xếp lịch', icon: Video },
-    { key: 'queue', label: 'Hàng đợi Đăng', icon: CalendarCheck2, badge: inboxReadyCount || jobs.length },
+    { key: 'queue', label: 'Hàng đợi Đăng', icon: CalendarCheck2, badge: pendingActionCount || jobs.length },
   ]
 
   return (
@@ -112,7 +114,7 @@ export function App() {
                 TikTok Phòng Trọ Studio
               </h1>
               <p className="text-[11px] text-slate-400">
-                Official Content Posting API v2 • Anti-Spam 5 lớp • Human Cadence
+                PC Web Studio ($0) &amp; Official API v2 • Anti-Spam 5 lớp • Human Cadence
               </p>
             </div>
           </div>
@@ -203,7 +205,7 @@ export function App() {
             onNavigateQueue={() => setTab('queue')}
           />
         )}
-        {tab === 'queue' && <ScheduleQueuePage jobs={jobs} onRefresh={refreshAll} />}
+        {tab === 'queue' && <ScheduleQueuePage jobs={jobs} systemStatus={systemStatus} onRefresh={refreshAll} />}
       </main>
     </div>
   )

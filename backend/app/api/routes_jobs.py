@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-import threading
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import desc, select
@@ -16,6 +17,8 @@ from app.api.schemas import (
     JobMetricsUpdate,
     PostJobCreate,
     SlotPlanRequest,
+    WebHandoffConfirmRequest,
+    WebHandoffPrepareRequest,
 )
 from app.db.models import (
     JobStatus,
@@ -36,33 +39,18 @@ from app.scheduler.circuit_breaker import (
     record_job_success,
 )
 from app.scheduler.planner import ScheduledSlotInfo, plan_next_slot
+from app.services.web_handoff import (
+    as_utc,
+    build_web_handoff_bundle,
+    prepare_web_handoff_job_locked,
+    recompute_room_last_posted_at,
+    resolve_safe_job_video_path,
+    reveal_file_in_os,
+    validate_web_schedule_window,
+    video_job_lock as _video_job_lock,
+)
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
-
-_video_locks_guard = threading.Lock()
-_video_locks: dict[str, list] = {}
-
-
-@contextmanager
-def _video_job_lock(video_asset_id: str):
-    with _video_locks_guard:
-        entry = _video_locks.get(video_asset_id)
-        if entry is None:
-            lock = threading.Lock()
-            _video_locks[video_asset_id] = [lock, 1]
-        else:
-            lock = entry[0]
-            entry[1] += 1
-    try:
-        with lock:
-            yield
-    finally:
-        with _video_locks_guard:
-            entry = _video_locks.get(video_asset_id)
-            if entry is not None:
-                entry[1] -= 1
-                if entry[1] <= 0:
-                    _video_locks.pop(video_asset_id, None)
 
 
 def _serialize_job(
@@ -75,13 +63,17 @@ def _serialize_job(
     acc = account_map.get(job.account_id)
     vid = video_map.get(job.video_asset_id)
     room = room_map.get(vid.room_id) if vid else None
+    normalized_ready = bool(vid and vid.normalized_path and Path(vid.normalized_path).exists())
     return {
         "id": job.id,
         "account_id": job.account_id,
         "account_nickname": acc.nickname if acc else "",
         "account_is_sandbox": acc.open_id.startswith("sandbox_") if acc else False,
+        "account_is_local_web": acc.open_id.startswith("webstudio_") if acc else False,
         "video_asset_id": job.video_asset_id,
         "video_filename": vid.original_filename if vid else "",
+        "normalized_video_path": vid.normalized_path if vid else "",
+        "normalized_ready": normalized_ready,
         "thumbnail_url": f"/api/videos/{vid.id}/thumbnail" if (vid and vid.thumbnail_path) else "",
         "room_id": room.id if room else "",
         "room_code": room.room_code if room else "",
@@ -105,6 +97,10 @@ def _serialize_job(
         "error_message": job.error_message,
         "uploaded_at": utc_iso(job.uploaded_at),
         "published_at": utc_iso(job.published_at),
+        "handoff_prepared_at": utc_iso(job.handoff_prepared_at),
+        "recommended_web_scheduled_at": utc_iso(job.recommended_web_scheduled_at),
+        "web_scheduled_at": utc_iso(job.web_scheduled_at),
+        "handoff_notes": job.handoff_notes,
         "views_24h": job.views_24h,
         "fyp_warning_flagged": job.fyp_warning_flagged,
         "created_at": utc_iso(job.created_at),
@@ -121,9 +117,15 @@ def _serialize_job(
     }
 
 
-def _compute_slot_for_account(session, account: TikTokAccount, cfg) -> tuple[datetime, str, str, list[str]]:
+def _compute_slot_for_account(
+    session,
+    account: TikTokAccount,
+    cfg,
+    publish_mode: str | None = None,
+) -> tuple[datetime, str, str, list[str]]:
     now = datetime.now(timezone.utc)
     since_24h = now - timedelta(hours=24)
+    effective_mode = publish_mode or account.publish_mode
     all_jobs = list(session.scalars(select(PostJob)).all())
     slot_infos = [
         ScheduledSlotInfo(
@@ -132,6 +134,8 @@ def _compute_slot_for_account(session, account: TikTokAccount, cfg) -> tuple[dat
             status=j.status,
             uploaded_at=j.uploaded_at,
             published_at=j.published_at,
+            recommended_web_scheduled_at=j.recommended_web_scheduled_at,
+            web_scheduled_at=j.web_scheduled_at,
         )
         for j in all_jobs
     ]
@@ -141,17 +145,14 @@ def _compute_slot_for_account(session, account: TikTokAccount, cfg) -> tuple[dat
         if j.account_id == account.id
         and j.status == JobStatus.INBOX_READY.value
         and j.uploaded_at is not None
-        and (
-            j.uploaded_at.replace(tzinfo=timezone.utc) if j.uploaded_at.tzinfo is None else j.uploaded_at
-        )
-        >= since_24h
+        and as_utc(j.uploaded_at) >= since_24h
     )
     plan = plan_next_slot(
         account_id=account.id,
         warmup_stage=account.warmup_stage,
         daily_post_cap=account.daily_post_cap,
         min_gap_minutes=account.min_gap_minutes,
-        publish_mode=account.publish_mode,
+        publish_mode=effective_mode,
         existing_jobs=slot_infos,
         pending_inbox_drafts_24h=pending_drafts,
         max_pending_inbox_drafts_24h=cfg.max_pending_inbox_drafts_24h,
@@ -194,12 +195,17 @@ def preview_next_slot(
     body: SlotPlanRequest,
     container: AppContainer = Depends(get_container),
 ) -> dict:
+    if body.publish_mode is not None and body.publish_mode not in {m.value for m in PublishMode}:
+        raise HTTPException(status_code=422, detail=f"publish_mode không hợp lệ: {body.publish_mode}")
     with container.db.session_factory() as session:
         account = session.get(TikTokAccount, body.account_id)
         if not account:
             raise HTTPException(status_code=404, detail="Không tìm thấy kênh TikTok.")
         scheduled_utc, local_iso, rationale, warnings = _compute_slot_for_account(
-            session, account, container.settings
+            session,
+            account,
+            container.settings,
+            publish_mode=body.publish_mode,
         )
     return {
         "scheduled_at_utc": scheduled_utc.isoformat(),
@@ -209,17 +215,63 @@ def preview_next_slot(
     }
 
 
-@router.post("")
-def create_post_job(
-    body: PostJobCreate,
-    container: AppContainer = Depends(get_container),
-) -> dict:
+def _create_queued_job_under_lock(container: AppContainer, body: PostJobCreate) -> dict:
     cfg = container.settings
     with _video_job_lock(body.video_asset_id):
         with container.db.session_factory() as session:
             if session.bind is not None and session.bind.dialect.name == "sqlite" and not session.in_transaction():
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             return _create_post_job_locked(session, body, cfg)
+
+
+@router.post("")
+async def create_post_job(
+    body: PostJobCreate,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    cfg = container.settings
+    created = await asyncio.to_thread(_create_queued_job_under_lock, container, body)
+    if not (body.prepare_immediately and created["publish_mode"] == PublishMode.WEB_STUDIO_HANDOFF.value):
+        return created
+
+    job_id = created["id"]
+    outcome = await asyncio.to_thread(
+        prepare_web_handoff_job_locked,
+        container.db.session_factory,
+        job_id,
+        body.video_asset_id,
+        cfg,
+    )
+    if not outcome.ok:
+        with container.db.session_factory() as cleanup_session:
+            stale = cleanup_session.get(PostJob, job_id)
+            if stale is not None:
+                cleanup_session.delete(stale)
+                cleanup_session.commit()
+        raise HTTPException(
+            status_code=422,
+            detail=outcome.message or f"Không thể chuẩn bị bàn giao ngay ({outcome.reason}).",
+        )
+
+    with container.db.session_factory() as session:
+        job = session.get(PostJob, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job vừa tạo.")
+        account = session.get(TikTokAccount, job.account_id)
+        video = session.get(VideoAsset, job.video_asset_id)
+        room = session.get(Room, video.room_id) if video else None
+        events = list(
+            session.scalars(
+                select(PublishEvent).where(PublishEvent.job_id == job.id).order_by(desc(PublishEvent.created_at))
+            ).all()
+        )
+        return _serialize_job(
+            job,
+            {account.id: account} if account else {},
+            {video.id: video} if video else {},
+            {room.id: room} if room else {},
+            events,
+        )
 
 
 def _create_post_job_locked(session, body: PostJobCreate, cfg) -> dict:
@@ -239,6 +291,8 @@ def _create_post_job_locked(session, body: PostJobCreate, cfg) -> dict:
         JobStatus.UPLOADING.value,
         JobStatus.POLLING.value,
         JobStatus.INBOX_READY.value,
+        JobStatus.READY_FOR_WEB_STUDIO.value,
+        JobStatus.SCHEDULED_ON_WEB.value,
     )
     existing_active = session.scalar(
         select(PostJob.id)
@@ -307,7 +361,7 @@ def _create_post_job_locked(session, body: PostJobCreate, cfg) -> dict:
         )
 
     publish_mode = body.publish_mode or account.publish_mode
-    if publish_mode not in {PublishMode.INBOX_DRAFT.value, PublishMode.DIRECT_POST.value}:
+    if publish_mode not in {m.value for m in PublishMode}:
         raise HTTPException(status_code=422, detail=f"publish_mode không hợp lệ: {publish_mode}")
 
     if publish_mode == PublishMode.DIRECT_POST.value:
@@ -354,13 +408,23 @@ def _create_post_job_locked(session, body: PostJobCreate, cfg) -> dict:
     # 6. Allocate natural jittered slot if scheduled_at omitted
     slot_rationale = "Người dùng chọn khung giờ thủ công."
     if body.scheduled_at is None:
-        scheduled_utc, _, slot_rationale, _ = _compute_slot_for_account(session, account, cfg)
-    else:
-        scheduled_utc = (
-            body.scheduled_at.replace(tzinfo=timezone.utc)
-            if body.scheduled_at.tzinfo is None
-            else body.scheduled_at.astimezone(timezone.utc)
+        scheduled_utc, _, slot_rationale, _ = _compute_slot_for_account(
+            session,
+            account,
+            cfg,
+            publish_mode=publish_mode,
         )
+    else:
+        scheduled_utc = as_utc(body.scheduled_at)
+        if body.prepare_immediately and publish_mode == PublishMode.WEB_STUDIO_HANDOFF.value:
+            ok_win, win_msg = validate_web_schedule_window(
+                scheduled_utc,
+                datetime.now(timezone.utc),
+                min_minutes=cfg.web_studio_min_schedule_minutes,
+                max_days=cfg.web_studio_max_schedule_days,
+            )
+            if not ok_win:
+                raise HTTPException(status_code=422, detail=win_msg)
 
     job = PostJob(
         account_id=account.id,
@@ -396,6 +460,88 @@ def _create_post_job_locked(session, body: PostJobCreate, cfg) -> dict:
     return _serialize_job(job, {account.id: account}, {video.id: video}, {room.id: room}, events)
 
 
+@router.post("/web-handoff/prepare")
+async def prepare_web_handoff_batch(
+    body: WebHandoffPrepareRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    """Prepare queued WEB_STUDIO_HANDOFF jobs in batch with per-job transaction isolation."""
+    cfg = container.settings
+    now = datetime.now(timezone.utc)
+    candidates: list[tuple[str, str]] = []
+    skipped: list[dict[str, str]] = []
+
+    with container.db.session_factory() as session:
+        if body.job_ids is not None:
+            unique_ids = list(dict.fromkeys(body.job_ids))
+            jobs_by_id = {
+                j.id: j
+                for j in session.scalars(select(PostJob).where(PostJob.id.in_(unique_ids))).all()
+            } if unique_ids else {}
+            for jid in unique_ids:
+                job = jobs_by_id.get(jid)
+                if job is None:
+                    skipped.append({"job_id": jid, "reason": "job_not_found"})
+                elif body.account_id and job.account_id != body.account_id:
+                    skipped.append({"job_id": jid, "reason": "account_mismatch"})
+                elif job.publish_mode != PublishMode.WEB_STUDIO_HANDOFF.value:
+                    skipped.append({"job_id": jid, "reason": "unsupported_publish_mode"})
+                elif job.status == JobStatus.READY_FOR_WEB_STUDIO.value:
+                    skipped.append({"job_id": jid, "reason": "already_prepared"})
+                elif job.status != JobStatus.QUEUED.value:
+                    skipped.append({"job_id": jid, "reason": f"invalid_status:{job.status}"})
+                else:
+                    candidates.append((job.id, job.video_asset_id))
+        else:
+            horizon_cutoff = now + timedelta(days=body.horizon_days)
+            stmt = (
+                select(PostJob)
+                .where(PostJob.publish_mode == PublishMode.WEB_STUDIO_HANDOFF.value)
+                .where(PostJob.status == JobStatus.QUEUED.value)
+                .where(PostJob.scheduled_at <= horizon_cutoff)
+                .order_by(PostJob.scheduled_at.asc())
+            )
+            if body.account_id:
+                stmt = stmt.where(PostJob.account_id == body.account_id)
+            for job in session.scalars(stmt).all():
+                candidates.append((job.id, job.video_asset_id))
+
+    prepared_job_ids: list[str] = []
+    cancelled_count = 0
+
+    for jid, vid_id in candidates:
+        if jid in container.worker._running_jobs:
+            skipped.append({"job_id": jid, "reason": "worker_in_progress"})
+            continue
+        outcome = await asyncio.to_thread(
+            prepare_web_handoff_job_locked,
+            container.db.session_factory,
+            jid,
+            vid_id,
+            cfg,
+            now_utc=now,
+            auto_cancel_rented=True,
+        )
+        if outcome.ok:
+            if outcome.reason == "already_prepared":
+                skipped.append({"job_id": jid, "reason": "already_prepared"})
+            else:
+                prepared_job_ids.append(jid)
+        elif outcome.status == JobStatus.CANCELLED.value and outcome.reason == "room_already_rented":
+            cancelled_count += 1
+        else:
+            skipped.append({"job_id": jid, "reason": outcome.reason or "prepare_failed"})
+
+    return {
+        "ok": True,
+        "prepared_count": len(prepared_job_ids),
+        "skipped_count": len(skipped),
+        "cancelled_count": cancelled_count,
+        "prepared_job_ids": prepared_job_ids,
+        "skipped": skipped,
+    }
+
+
 @router.post("/{job_id}/run-now")
 async def run_job_now(job_id: str, container: AppContainer = Depends(get_container)) -> dict:
     with container.db.session_factory() as session:
@@ -429,7 +575,11 @@ async def run_job_now(job_id: str, container: AppContainer = Depends(get_contain
                 detail=f"Kênh đang bị tạm dừng bảo vệ: {health.reason}",
             )
 
-        if account.open_id.startswith("sandbox_"):
+        is_web_handoff = job.publish_mode == PublishMode.WEB_STUDIO_HANDOFF.value
+        video_id = video.id
+        is_sandbox = account.open_id.startswith("sandbox_")
+
+        if not is_web_handoff and is_sandbox:
             # Safe local simulation for sandbox accounts without real TikTok OAuth tokens
             now = datetime.now(timezone.utc)
             if job.publish_mode == PublishMode.INBOX_DRAFT.value:
@@ -449,8 +599,231 @@ async def run_job_now(job_id: str, container: AppContainer = Depends(get_contain
             session.commit()
             return {"job_id": job.id, "status": job.status, "message": msg}
 
+    if is_web_handoff:
+        if job_id in container.worker._running_jobs:
+            raise HTTPException(status_code=409, detail="Job đang được SchedulerWorker xử lý.")
+        outcome = await asyncio.to_thread(
+            prepare_web_handoff_job_locked,
+            container.db.session_factory,
+            job_id,
+            video_id,
+            container.settings,
+            auto_cancel_rented=False,
+        )
+        if not outcome.ok:
+            raise HTTPException(
+                status_code=422,
+                detail=outcome.message or f"Không thể chuẩn bị bàn giao TikTok Studio Web ({outcome.reason}).",
+            )
+        return {
+            "job_id": job_id,
+            "status": JobStatus.READY_FOR_WEB_STUDIO.value,
+            "message": "Đã chuẩn bị gói bàn giao PC TikTok Studio Web (MP4 sạch & khung giờ hẹn hợp lệ).",
+        }
+
     final_status = await container.worker.execute_job(job_id)
     return {"job_id": job_id, "status": final_status}
+
+
+@router.get("/{job_id}/web-handoff-bundle")
+def get_web_handoff_bundle(
+    job_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    with container.db.session_factory() as session:
+        job = session.get(PostJob, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job.")
+        if job.publish_mode != PublishMode.WEB_STUDIO_HANDOFF.value:
+            raise HTTPException(
+                status_code=400,
+                detail="Job này không sử dụng chế độ PC Web Studio Handoff.",
+            )
+        account = session.get(TikTokAccount, job.account_id)
+        video = session.get(VideoAsset, job.video_asset_id)
+        room = session.get(Room, video.room_id) if video else None
+        if not account or not video or not room:
+            raise HTTPException(status_code=404, detail="Thiếu dữ liệu kênh, video hoặc phòng của job.")
+        try:
+            return build_web_handoff_bundle(job, account, video, room, container.settings)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{job_id}/reveal-file")
+def reveal_job_video_file(
+    job_id: str,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    cfg = container.settings
+    with container.db.session_factory() as session:
+        job = session.get(PostJob, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job.")
+        video = session.get(VideoAsset, job.video_asset_id)
+        if not video:
+            raise HTTPException(status_code=404, detail="Không tìm thấy video của job.")
+        try:
+            target_path, _ = resolve_safe_job_video_path(video, cfg.data_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if not target_path.exists() or not target_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy file video tại {target_path}")
+
+    return reveal_file_in_os(target_path, allow_os_open=not cfg.disable_os_shell_open)
+
+
+@router.post("/{job_id}/confirm-web-handoff")
+def confirm_web_handoff(
+    job_id: str,
+    body: WebHandoffConfirmRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict:
+    cfg = container.settings
+    now = datetime.now(timezone.utc)
+    tz = ZoneInfo(cfg.app_timezone)
+
+    def _resolve_confirm_utc(dt: datetime | None) -> datetime | None:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=tz).astimezone(timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    with container.db.session_factory() as session:
+        if session.bind is not None and session.bind.dialect.name == "sqlite" and not session.in_transaction():
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        job = session.get(PostJob, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job.")
+        if job.publish_mode != PublishMode.WEB_STUDIO_HANDOFF.value:
+            raise HTTPException(
+                status_code=400,
+                detail="Chỉ xác nhận Web Handoff cho job ở chế độ WEB_STUDIO_HANDOFF.",
+            )
+
+        allowed_from = {
+            "SCHEDULED_ON_WEB": {JobStatus.READY_FOR_WEB_STUDIO.value},
+            "PUBLISHED": {JobStatus.READY_FOR_WEB_STUDIO.value, JobStatus.SCHEDULED_ON_WEB.value},
+            "RETURN_TO_QUEUE": {JobStatus.READY_FOR_WEB_STUDIO.value, JobStatus.SCHEDULED_ON_WEB.value},
+        }[body.outcome]
+        if job.status not in allowed_from:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Không thể thực hiện '{body.outcome}' khi job đang ở trạng thái {job.status}.",
+            )
+
+        account = session.get(TikTokAccount, job.account_id)
+        video = session.get(VideoAsset, job.video_asset_id)
+        room = session.get(Room, video.room_id) if video else None
+        if not account or not video or not room:
+            raise HTTPException(status_code=404, detail="Thiếu dữ liệu kênh, video hoặc phòng của job.")
+
+        if body.outcome == "SCHEDULED_ON_WEB":
+            target_dt = _resolve_confirm_utc(body.web_scheduled_at) or as_utc(
+                job.recommended_web_scheduled_at or job.scheduled_at
+            )
+            min_allowed = now - timedelta(minutes=5)
+            max_allowed = now + timedelta(days=cfg.web_studio_max_schedule_days) + timedelta(minutes=5)
+            if target_dt < min_allowed or target_dt > max_allowed:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Thời điểm web_scheduled_at phải nằm trong khoảng hiện tại đến "
+                        f"+{cfg.web_studio_max_schedule_days} ngày theo quy định TikTok Studio Web."
+                    ),
+                )
+            job.status = JobStatus.SCHEDULED_ON_WEB.value
+            job.web_scheduled_at = target_dt
+            job.uploaded_at = job.uploaded_at or now
+            job.handoff_notes = body.note.strip()
+            recompute_room_last_posted_at(session, room)
+            record_job_success(session, account)
+            local_str = target_dt.astimezone(tz).strftime("%Y-%m-%d %H:%M")
+            session.add(
+                PublishEvent(
+                    job_id=job.id,
+                    stage="WEB_SCHEDULED_CONFIRMED",
+                    level="INFO",
+                    message=f"Operator xác nhận đã hẹn lịch trên TikTok Studio Web lúc {local_str} ({cfg.app_timezone}).",
+                )
+            )
+        elif body.outcome == "PUBLISHED":
+            job.status = JobStatus.PUBLISHED.value
+            job.published_at = now
+            job.uploaded_at = job.uploaded_at or now
+            if body.web_scheduled_at is not None:
+                job.web_scheduled_at = _resolve_confirm_utc(body.web_scheduled_at)
+            job.handoff_notes = body.note.strip()
+            recompute_room_last_posted_at(session, room)
+            record_job_success(session, account)
+            session.add(
+                PublishEvent(
+                    job_id=job.id,
+                    stage="USER_CONFIRMED",
+                    level="INFO",
+                    message="Operator xác nhận đã đăng công khai trên TikTok Studio Web. Đã cập nhật Cooldown & Daily Cap.",
+                )
+            )
+        else:  # RETURN_TO_QUEUE
+            if as_utc(job.scheduled_at) <= now + timedelta(minutes=5):
+                all_jobs = list(session.scalars(select(PostJob)).all())
+                slot_infos = [
+                    ScheduledSlotInfo(
+                        account_id=j.account_id,
+                        scheduled_at=j.scheduled_at,
+                        status=j.status,
+                        uploaded_at=j.uploaded_at,
+                        published_at=j.published_at,
+                        recommended_web_scheduled_at=j.recommended_web_scheduled_at,
+                        web_scheduled_at=j.web_scheduled_at,
+                    )
+                    for j in all_jobs
+                    if j.id != job.id
+                ]
+                try:
+                    plan = plan_next_slot(
+                        account_id=account.id,
+                        warmup_stage=account.warmup_stage,
+                        daily_post_cap=account.daily_post_cap,
+                        min_gap_minutes=account.min_gap_minutes,
+                        publish_mode=job.publish_mode,
+                        existing_jobs=slot_infos,
+                        multi_account_stagger_minutes=cfg.multi_account_stagger_minutes,
+                        tz_name=cfg.app_timezone,
+                        earliest_utc=now + timedelta(minutes=cfg.web_studio_lead_buffer_minutes),
+                    )
+                except RuntimeError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                job.scheduled_at = plan.scheduled_at_utc
+
+            job.web_scheduled_at = None
+            job.handoff_prepared_at = None
+            job.recommended_web_scheduled_at = None
+            job.status = JobStatus.QUEUED.value
+            job.handoff_notes = body.note.strip()
+            recompute_room_last_posted_at(session, room)
+            session.add(
+                PublishEvent(
+                    job_id=job.id,
+                    stage="WEB_HANDOFF_RETURNED",
+                    level="INFO",
+                    message="Đã đưa job trở lại hàng đợi QUEUED để chuẩn bị lại sau.",
+                )
+            )
+
+        session.commit()
+        session.refresh(job)
+        session.refresh(room)
+        return {
+            "ok": True,
+            "job_id": job.id,
+            "status": job.status,
+            "scheduled_at": utc_iso(job.scheduled_at),
+            "web_scheduled_at": utc_iso(job.web_scheduled_at),
+            "room_last_posted_at": utc_iso(room.last_posted_at),
+        }
 
 
 @router.post("/{job_id}/confirm-published")
@@ -541,13 +914,28 @@ def update_job_metrics(
 
 @router.post("/{job_id}/cancel")
 def cancel_job(job_id: str, container: AppContainer = Depends(get_container)) -> dict:
+    cancellable_statuses = {
+        JobStatus.QUEUED.value,
+        JobStatus.DRAFT.value,
+        JobStatus.FAILED.value,
+        JobStatus.READY_FOR_WEB_STUDIO.value,
+        JobStatus.SCHEDULED_ON_WEB.value,
+    }
     with container.db.session_factory() as session:
+        if session.bind is not None and session.bind.dialect.name == "sqlite" and not session.in_transaction():
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         job = session.get(PostJob, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Không tìm thấy job.")
-        if job.status not in {JobStatus.QUEUED.value, JobStatus.DRAFT.value, JobStatus.FAILED.value}:
+        if job.status not in cancellable_statuses:
             raise HTTPException(status_code=400, detail=f"Không thể hủy job đang ở trạng thái {job.status}.")
+        was_scheduled_on_web = job.status == JobStatus.SCHEDULED_ON_WEB.value
         job.status = JobStatus.CANCELLED.value
+        if was_scheduled_on_web:
+            video = session.get(VideoAsset, job.video_asset_id)
+            room = session.get(Room, video.room_id) if video else None
+            if room is not None:
+                recompute_room_last_posted_at(session, room)
         session.add(PublishEvent(job_id=job.id, stage="CANCELLED", level="INFO", message="Người dùng hủy lịch đăng."))
         session.commit()
     return {"ok": True, "job_id": job_id, "status": JobStatus.CANCELLED.value}
@@ -582,9 +970,17 @@ def retry_failed_job(job_id: str, container: AppContainer = Depends(get_containe
         if not health.allowed:
             raise HTTPException(status_code=422, detail=f"Hãy bấm Resume kênh trước khi retry: {health.reason}")
 
-        scheduled_utc, _, rationale, _ = _compute_slot_for_account(session, account, container.settings)
+        scheduled_utc, _, rationale, _ = _compute_slot_for_account(
+            session,
+            account,
+            container.settings,
+            publish_mode=job.publish_mode,
+        )
         job.status = JobStatus.QUEUED.value
         job.scheduled_at = scheduled_utc
+        job.handoff_prepared_at = None
+        job.recommended_web_scheduled_at = None
+        job.web_scheduled_at = None
         job.error_code = ""
         job.error_message = ""
         session.add(

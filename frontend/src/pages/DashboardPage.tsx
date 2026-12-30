@@ -4,13 +4,21 @@ import {
   AlertOctagon,
   CheckCircle2,
   ExternalLink,
+  Laptop,
   PauseCircle,
   PlayCircle,
   Plus,
   ShieldAlert,
   Trash2,
 } from 'lucide-react'
-import { api, formatLocalTime, type HealthLog, type SystemStatus, type TikTokAccount } from '../api/client'
+import {
+  api,
+  formatLocalTime,
+  type HealthLog,
+  type PublishMode,
+  type SystemStatus,
+  type TikTokAccount,
+} from '../api/client'
 
 interface Props {
   systemStatus: SystemStatus | null
@@ -21,7 +29,9 @@ interface Props {
 export function DashboardPage({ systemStatus, accounts, onRefresh }: Props) {
   const [sandboxName, setSandboxName] = useState('')
   const [sandboxDistrict, setSandboxDistrict] = useState('Quận Bình Thạnh')
-  const [sandboxMode, setSandboxMode] = useState<'INBOX_DRAFT' | 'DIRECT_POST'>('INBOX_DRAFT')
+  const [sandboxMode, setSandboxMode] = useState<PublishMode>('WEB_STUDIO_HANDOFF')
+  const [localWebName, setLocalWebName] = useState('')
+  const [localWebDistrict, setLocalWebDistrict] = useState('Quận Bình Thạnh')
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [selectedLogsAccount, setSelectedLogsAccount] = useState<string | null>(null)
@@ -48,14 +58,47 @@ export function DashboardPage({ systemStatus, accounts, onRefresh }: Props) {
     setBusy(true)
     setFeedback(null)
     try {
-      await api.createSandboxAccount({
+      await api.createDemoAccount({
         nickname: sandboxName.trim(),
         district_focus: sandboxDistrict.trim(),
         publish_mode: sandboxMode,
         warmup_stage: 'WARMUP',
+        ...(sandboxMode === 'WEB_STUDIO_HANDOFF' ? { is_local_web: true } : {}),
       })
       setSandboxName('')
-      setFeedback({ type: 'ok', text: 'Đã tạo kênh Sandbox cục bộ (chế độ Warmup 1 bài/ngày).' })
+      setFeedback({
+        type: 'ok',
+        text:
+          sandboxMode === 'WEB_STUDIO_HANDOFF'
+            ? 'Đã tạo kênh PC Web Studio Handoff ($0 — chế độ Warmup 1 bài/ngày).'
+            : 'Đã tạo kênh Sandbox cục bộ (chế độ Warmup 1 bài/ngày).',
+      })
+      await onRefresh()
+    } catch (err) {
+      setFeedback({ type: 'err', text: (err as Error).message })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleCreateLocalWebChannel(e: React.FormEvent) {
+    e.preventDefault()
+    const nickname = localWebName.trim() || `Kênh Web Studio (${localWebDistrict.trim() || 'HCM'})`
+    setBusy(true)
+    setFeedback(null)
+    try {
+      await api.createDemoAccount({
+        nickname,
+        district_focus: localWebDistrict.trim() || 'Quận Bình Thạnh',
+        publish_mode: 'WEB_STUDIO_HANDOFF',
+        warmup_stage: 'WARMUP',
+        is_local_web: true,
+      })
+      setLocalWebName('')
+      setFeedback({
+        type: 'ok',
+        text: `Đã tạo kênh "$0 PC Web Studio Handoff" (${nickname}) — không cần API Key, sẵn sàng bàn giao lên TikTok Studio Web.`,
+      })
       await onRefresh()
     } catch (err) {
       setFeedback({ type: 'err', text: (err as Error).message })
@@ -204,8 +247,63 @@ export function DashboardPage({ systemStatus, accounts, onRefresh }: Props) {
         </div>
       ) : null}
 
-      {/* Connect Official TikTok or Create Local Sandbox */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {/* Connect Official TikTok, $0 PC Web Studio Handoff, or Local Sandbox */}
+      <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <form
+          onSubmit={handleCreateLocalWebChannel}
+          aria-labelledby="local-web-heading"
+          className="rounded-xl border border-violet-500/45 bg-gradient-to-br from-slate-900/95 via-slate-900/90 to-violet-950/30 p-5 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 id="local-web-heading" className="text-base font-semibold text-violet-100 flex items-center gap-2">
+              <Laptop className="h-4 w-4 text-violet-400 shrink-0" aria-hidden="true" />
+              $0 PC Web Studio Handoff
+            </h2>
+            <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+              $0 mãi mãi
+            </span>
+          </div>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Không cần TikTok API Key hay Audit. Chạy đủ Anti-Spam 5 lớp + FFmpeg sạch trên máy, sau đó kéo thả
+            và hẹn lịch Public (<strong>15 phút – 10 ngày</strong>) trực tiếp trên TikTok Studio Web chính chủ.
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label htmlFor="lw-name" className="block text-xs text-slate-400 mb-1">
+                Tên kênh TikTok
+              </label>
+              <input
+                id="lw-name"
+                name="local_web_nickname"
+                value={localWebName}
+                onChange={(e) => setLocalWebName(e.target.value)}
+                placeholder="VD: Trọ Xinh Bình Thạnh"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+            <div>
+              <label htmlFor="lw-district" className="block text-xs text-slate-400 mb-1">
+                Quận trọng tâm
+              </label>
+              <input
+                id="lw-district"
+                name="local_web_district"
+                value={localWebDistrict}
+                onChange={(e) => setLocalWebDistrict(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              />
+            </div>
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            Tạo kênh PC Web Studio ($0)
+          </button>
+        </form>
+
         <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 space-y-3">
           <h2 className="text-base font-semibold text-slate-100">Kết nối kênh TikTok chính thức (OAuth v2 PKCE)</h2>
           <p className="text-xs text-slate-400 leading-relaxed">
@@ -275,9 +373,10 @@ export function DashboardPage({ systemStatus, accounts, onRefresh }: Props) {
                 id="sb-mode"
                 name="publish_mode"
                 value={sandboxMode}
-                onChange={(e) => setSandboxMode(e.target.value as 'INBOX_DRAFT' | 'DIRECT_POST')}
+                onChange={(e) => setSandboxMode(e.target.value as PublishMode)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
               >
+                <option value="WEB_STUDIO_HANDOFF">PC Web Studio ($0)</option>
                 <option value="INBOX_DRAFT">Inbox Draft</option>
                 <option value="DIRECT_POST">Direct Post</option>
               </select>
@@ -289,7 +388,7 @@ export function DashboardPage({ systemStatus, accounts, onRefresh }: Props) {
             className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-3.5 py-2 text-sm font-semibold text-slate-950 hover:bg-white disabled:opacity-50"
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
-            Tạo kênh Sandbox
+            Tạo kênh cục bộ
           </button>
         </form>
       </section>
@@ -325,9 +424,19 @@ export function DashboardPage({ systemStatus, accounts, onRefresh }: Props) {
                         <h3 className="font-semibold text-slate-100 break-words [overflow-wrap:anywhere]">
                           {acc.nickname}
                         </h3>
+                        {acc.is_local_web ? (
+                          <span className="rounded border border-violet-500/40 bg-violet-500/20 px-2 py-0.5 text-[11px] font-medium text-violet-200">
+                            local_web • $0
+                          </span>
+                        ) : null}
                         {acc.is_sandbox ? (
                           <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
                             Sandbox
+                          </span>
+                        ) : null}
+                        {acc.publish_mode === 'WEB_STUDIO_HANDOFF' ? (
+                          <span className="rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-200">
+                            Web Studio $0
                           </span>
                         ) : null}
                         <span
@@ -444,13 +553,14 @@ export function DashboardPage({ systemStatus, accounts, onRefresh }: Props) {
                         value={acc.publish_mode}
                         onChange={(e) =>
                           handleStageOrModeChange(acc, {
-                            publish_mode: e.target.value as 'INBOX_DRAFT' | 'DIRECT_POST',
+                            publish_mode: e.target.value as PublishMode,
                           })
                         }
                         className="max-w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200"
                       >
                         <option value="INBOX_DRAFT">Mode A: Inbox Draft</option>
                         <option value="DIRECT_POST">Mode B: Direct Post</option>
+                        <option value="WEB_STUDIO_HANDOFF">Mode C: PC Web Studio Handoff ($0)</option>
                       </select>
 
                       {!isPaused ? (

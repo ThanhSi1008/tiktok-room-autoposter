@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -13,6 +13,7 @@ class DemoAccountCreate(BaseModel):
     district_focus: str = Field(default="Quận Bình Thạnh", max_length=120)
     publish_mode: str = Field(default="INBOX_DRAFT")
     warmup_stage: str = Field(default="WARMUP")
+    is_local_web: bool = False
 
     @field_validator("nickname", mode="before")
     @classmethod
@@ -93,6 +94,7 @@ class CaptionLintRequest(BaseModel):
 
 class SlotPlanRequest(BaseModel):
     account_id: str
+    publish_mode: str | None = None
 
 
 class PostJobCreate(BaseModel):
@@ -111,6 +113,7 @@ class PostJobCreate(BaseModel):
     brand_content_toggle: bool = False
     music_consent_accepted: bool = False
     scheduled_at: datetime | None = None
+    prepare_immediately: bool = False
 
     @model_validator(mode="after")
     def validate_commercial_disclosure(self) -> "PostJobCreate":
@@ -133,6 +136,18 @@ class JobFypWarningRequest(BaseModel):
 
 class JobMetricsUpdate(BaseModel):
     views_24h: int = Field(..., ge=0)
+
+
+class WebHandoffPrepareRequest(BaseModel):
+    account_id: str | None = None
+    job_ids: list[str] | None = None
+    horizon_days: int = Field(default=7, ge=1, le=10)
+
+
+class WebHandoffConfirmRequest(BaseModel):
+    outcome: Literal["SCHEDULED_ON_WEB", "PUBLISHED", "RETURN_TO_QUEUE"]
+    web_scheduled_at: datetime | None = None
+    note: str = Field(default="", max_length=500)
 
 
 class GenericMessage(BaseModel):

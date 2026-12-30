@@ -59,6 +59,13 @@ class Settings(BaseSettings):
     circuit_breaker_pause_hours: int = 24
     circuit_breaker_spam_pause_hours: int = 48
 
+    # PC Web Studio Handoff (Cách 2: $0 official TikTok Studio Web)
+    web_studio_upload_url: str = "https://www.tiktok.com/tiktokstudio/upload"
+    web_studio_min_schedule_minutes: int = 15
+    web_studio_lead_buffer_minutes: int = 20
+    web_studio_max_schedule_days: int = 10
+    disable_os_shell_open: bool = False
+
     # Notifications
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""

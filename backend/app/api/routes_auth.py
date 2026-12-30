@@ -138,20 +138,24 @@ def create_local_sandbox_account(
     body: DemoAccountCreate,
     container: AppContainer = Depends(get_container),
 ) -> dict:
-    """Create a local offline/sandbox TikTok channel profile for testing Anti-Spam QA & Scheduling before OAuth setup."""
-    mode = (
-        PublishMode.DIRECT_POST.value
-        if body.publish_mode == PublishMode.DIRECT_POST.value
-        else PublishMode.INBOX_DRAFT.value
-    )
+    """Create a local offline/sandbox or $0 PC Web Studio Handoff TikTok channel profile without OAuth keys."""
+    if body.publish_mode in {m.value for m in PublishMode}:
+        mode = body.publish_mode
+    else:
+        mode = PublishMode.INBOX_DRAFT.value
+
+    is_local_web = mode == PublishMode.WEB_STUDIO_HANDOFF.value or body.is_local_web
     stage = (
         WarmupStage.ESTABLISHED.value
         if body.warmup_stage == WarmupStage.ESTABLISHED.value
         else WarmupStage.WARMUP.value
     )
+    open_id = f"webstudio_{secrets.token_hex(6)}" if is_local_web else f"sandbox_{secrets.token_hex(6)}"
+    token_scope = "web.studio.handoff" if is_local_web else "sandbox.local"
+
     with container.db.session_factory() as session:
         account = TikTokAccount(
-            open_id=f"sandbox_{secrets.token_hex(6)}",
+            open_id=open_id,
             nickname=body.nickname.strip(),
             avatar_url="",
             district_focus=body.district_focus.strip(),
@@ -159,7 +163,7 @@ def create_local_sandbox_account(
             warmup_stage=stage,
             daily_post_cap=1 if stage == WarmupStage.WARMUP.value else 2,
             min_gap_minutes=210,
-            token_scope="sandbox.local",
+            token_scope=token_scope,
         )
         session.add(account)
         session.commit()
@@ -171,5 +175,6 @@ def create_local_sandbox_account(
             "district_focus": account.district_focus,
             "publish_mode": account.publish_mode,
             "warmup_stage": account.warmup_stage,
-            "is_sandbox": True,
+            "is_sandbox": not is_local_web,
+            "is_local_web": is_local_web,
         }

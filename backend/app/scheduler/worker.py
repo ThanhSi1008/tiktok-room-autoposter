@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ from app.scheduler.circuit_breaker import (
     record_job_success,
 )
 from app.scheduler.planner import ScheduledSlotInfo, plan_next_slot
+from app.services.web_handoff import prepare_web_handoff_job_locked
 from app.tiktok.adapter import PublishRequest, get_publisher_adapter
 from app.tiktok.client import (
     AUTH_ERROR_CODES,
@@ -215,6 +217,85 @@ class SchedulerWorker:
                     session.commit()
                     return "PAUSED"
 
+                is_web_handoff = job.publish_mode == PublishMode.WEB_STUDIO_HANDOFF.value
+                web_video_asset_id = video.id
+
+            # 2b. PC Web Studio Handoff (must run BEFORE sandbox_ and TikTok API, never trip Circuit Breaker)
+            if is_web_handoff:
+                try:
+                    outcome = await asyncio.to_thread(
+                        prepare_web_handoff_job_locked,
+                        self._session_factory,
+                        job_id,
+                        web_video_asset_id,
+                        self._settings,
+                        now_utc=now,
+                        auto_cancel_rented=True,
+                    )
+                    if outcome.ok:
+                        if (
+                            outcome.status == JobStatus.READY_FOR_WEB_STUDIO.value
+                            and outcome.recommended_local_time_iso
+                        ):
+                            await self._notifier.notify_web_handoff_ready(
+                                account_nickname=outcome.account_nickname,
+                                room_code=outcome.room_code,
+                                district=outcome.room_district,
+                                recommended_local_time=outcome.recommended_local_time_iso,
+                                caption_text=outcome.caption_text,
+                                video_filename=outcome.video_filename,
+                            )
+                        return outcome.status
+
+                    if outcome.status in {"PAUSED", JobStatus.CANCELLED.value, JobStatus.FAILED.value, "NOT_FOUND"}:
+                        return outcome.status
+
+                    # Due job could not fit 10d window or failed preparation: mark FAILED without tripping Circuit Breaker
+                    with self._session_factory() as fail_session:
+                        fail_job = fail_session.get(PostJob, job_id)
+                        if fail_job is not None and fail_job.status == JobStatus.QUEUED.value:
+                            fail_job.status = JobStatus.FAILED.value
+                            fail_job.error_code = outcome.reason or "web_handoff_failed"
+                            fail_job.error_message = (outcome.message or "Không thể chuẩn bị bàn giao TikTok Studio Web.")[:500]
+                            self._log_event(
+                                fail_session,
+                                fail_job.id,
+                                "WEB_HANDOFF_FAILED",
+                                "ERROR",
+                                fail_job.error_message,
+                            )
+                            fail_session.commit()
+                    return JobStatus.FAILED.value
+                except Exception as exc:
+                    logger.exception("Unexpected local error preparing WEB_STUDIO_HANDOFF job %s", job_id)
+                    with self._session_factory() as fail_session:
+                        fail_job = fail_session.get(PostJob, job_id)
+                        if fail_job is not None:
+                            fail_job.status = JobStatus.FAILED.value
+                            fail_job.error_code = "web_handoff_local_error"
+                            fail_job.error_message = str(exc)[:500]
+                            self._log_event(
+                                fail_session,
+                                fail_job.id,
+                                "WEB_HANDOFF_FAILED",
+                                "ERROR",
+                                f"[web_handoff_local_error] {str(exc)[:300]}",
+                            )
+                            fail_session.commit()
+                    return JobStatus.FAILED.value
+
+            with self._session_factory() as session:
+                job = session.get(PostJob, job_id)
+                if job is None:
+                    return "NOT_FOUND"
+                if job.status != JobStatus.QUEUED.value:
+                    return job.status
+                account = session.get(TikTokAccount, job.account_id)
+                video = session.get(VideoAsset, job.video_asset_id)
+                room = session.get(Room, video.room_id) if video else None
+                if not account or not video or not room:
+                    return "NOT_FOUND"
+
                 # 3. Inbox Draft pending cap check (< 5/24h TikTok rule)
                 if job.publish_mode == PublishMode.INBOX_DRAFT.value:
                     since = now - timedelta(hours=24)
@@ -233,6 +314,8 @@ class SchedulerWorker:
                                 status=j.status,
                                 uploaded_at=j.uploaded_at,
                                 published_at=j.published_at,
+                                recommended_web_scheduled_at=j.recommended_web_scheduled_at,
+                                web_scheduled_at=j.web_scheduled_at,
                             )
                             for j in all_jobs
                             if j.id != job.id

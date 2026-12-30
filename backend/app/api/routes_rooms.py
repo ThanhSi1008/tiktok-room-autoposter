@@ -201,6 +201,7 @@ def update_room(
     container: AppContainer = Depends(get_container),
 ) -> dict:
     cancelled_jobs = 0
+    scheduled_on_web_warning_count = 0
     with container.db.session_factory() as session:
         room = session.get(Room, room_id)
         if not room:
@@ -231,17 +232,21 @@ def update_room(
                 raise HTTPException(status_code=400, detail="Trạng thái phòng chỉ nhận AVAILABLE hoặc RENTED.")
             room.status = body.status
             if body.status == RoomStatus.RENTED.value:
-                # Auto-cancel queued jobs for rented room so channel never posts stale listings
+                # Auto-cancel queued and ready-for-web-studio jobs for rented room so channel never posts stale listings
                 video_ids = [v.id for v in room.videos]
                 if video_ids:
-                    queued_jobs = list(
+                    cancellable_jobs = list(
                         session.scalars(
                             select(PostJob)
                             .where(PostJob.video_asset_id.in_(video_ids))
-                            .where(PostJob.status == JobStatus.QUEUED.value)
+                            .where(
+                                PostJob.status.in_(
+                                    [JobStatus.QUEUED.value, JobStatus.READY_FOR_WEB_STUDIO.value]
+                                )
+                            )
                         ).all()
                     )
-                    for job in queued_jobs:
+                    for job in cancellable_jobs:
                         job.status = JobStatus.CANCELLED.value
                         job.error_code = "room_marked_rented"
                         job.error_message = "Tự động hủy lịch vì phòng đã chuyển trạng thái Đã thuê."
@@ -254,11 +259,21 @@ def update_room(
                             )
                         )
                         cancelled_jobs += 1
+                    scheduled_on_web_warning_count = len(
+                        list(
+                            session.scalars(
+                                select(PostJob.id)
+                                .where(PostJob.video_asset_id.in_(video_ids))
+                                .where(PostJob.status == JobStatus.SCHEDULED_ON_WEB.value)
+                            ).all()
+                        )
+                    )
 
         session.commit()
         session.refresh(room)
         data = _serialize_room(room, len(room.videos))
         data["cancelled_jobs"] = cancelled_jobs
+        data["scheduled_on_web_warning_count"] = scheduled_on_web_warning_count
         return data
 
 
